@@ -18,22 +18,59 @@ import unicodedata
 from collections import deque
 
 HOME = os.path.expanduser("~")
-PROJECTS = os.path.join(HOME, ".claude", "projects")
-SETTINGS = os.path.join(HOME, ".claude", "settings.json")
+CONFIG_DIR = os.environ.get("HERDR_PLUGIN_CONFIG_DIR",
+                            os.path.join(HOME, ".config", "herdr", "plugins", "config", "transcripts"))
+CONFIG = os.path.join(CONFIG_DIR, "config.toml")
+
+
+def config_value(key, default=""):
+    """One raw value from the config file, readable before the providers are defined."""
+    try:
+        with open(CONFIG) as fh:
+            for line in fh:
+                m = re.match(r"\s*([A-Za-z_]\w*)\s*=\s*(.+?)\s*$", line)
+                if m and m.group(1) == key:
+                    return m.group(2).strip('"')
+    except OSError:
+        pass
+    return default
+
+
+def config_list(key):
+    return [item.strip() for item in config_value(key).split(",") if item.strip()]
+
+
+DEFAULT_CLAUDE = os.path.join(HOME, ".claude")
+
+
+def read_claude_roots():
+    """Claude Code config folders to read: `claude_roots` in the config, else $CLAUDE_CONFIG_DIR,
+    else ~/.claude. Each item is `path[@tier][=launcher]`."""
+    items = config_list("claude_roots") or [os.environ.get("CLAUDE_CONFIG_DIR") or DEFAULT_CLAUDE]
+    roots = []
+    for item in items:
+        path, _, launcher = item.partition("=")
+        path, _, tier = path.partition("@")
+        roots.append({"path": os.path.expanduser(path.strip()), "tier": tier.strip(),
+                      "launcher": launcher.strip()})
+    return roots
+
+
+CLAUDE_ROOTS = read_claude_roots()
+PROJECTS = os.path.join(CLAUDE_ROOTS[0]["path"], "projects")
+SETTINGS = os.path.join(CLAUDE_ROOTS[0]["path"], "settings.json")
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
 CODEX_SESSIONS = os.path.join(CODEX_HOME, "sessions")
 CODEX_NAMES = os.path.join(CODEX_HOME, "session_index.jsonl")
 OPENCODE_HOME = os.path.join(HOME, ".local", "share", "opencode")
 DROID_SESSIONS = os.path.join(HOME, ".factory", "sessions")
 COPILOT_STATE = os.path.join(HOME, ".copilot", "session-state")
-CACHE_DIR = os.path.join(HOME, ".cache", "herdr-transcripts")
+CACHE_DIR = os.path.expanduser(os.environ.get("TRANSCRIPTS_CACHE_DIR") or config_value("cache_dir")
+                               or os.path.join(HOME, ".cache", "herdr-transcripts"))
 INDEX = os.path.join(CACHE_DIR, "index.bin")
 SNAPSHOT_FILE = os.path.join(CACHE_DIR, "snapshot.json")
 LOCK = os.path.join(CACHE_DIR, "lock")
 TURNS_DIR = os.path.join(CACHE_DIR, "turns")
-CONFIG_DIR = os.environ.get("HERDR_PLUGIN_CONFIG_DIR",
-                            os.path.join(HOME, ".config", "herdr", "plugins", "config", "transcripts"))
-CONFIG = os.path.join(CONFIG_DIR, "config.toml")
 HERDR_CONFIG = os.environ.get("HERDR_CONFIG_PATH") or os.path.join(HOME, ".config", "herdr", "config.toml")
 SELF = os.path.realpath(__file__)
 Q = shlex.quote(SELF)
@@ -59,6 +96,12 @@ DEFAULTS = {
     "agent": "all",
     "skip_permissions": False,
     "chrome": False,
+    "claude_roots": "",
+    "disabled_agents": "",
+    "cache_dir": "",
+    "agent_tiers": "",
+    "restricted_tiers": "",
+    "retention_fix": True,
 }
 
 SCOPES = [("conversation", "1,2,3"), ("titles", "1"), ("prompts", "2"),
@@ -951,6 +994,7 @@ def parse_kimi(path):
 
 PROVIDERS = {
     "claude": {"root": PROJECTS, "files": os.path.join(PROJECTS, "*", "*.jsonl"), "sid": jsonl_sid,
+               "scan": lambda provider, spec: claude_scan(provider, spec),
                "parse": parse_transcript, "resume": ("claude", "--resume", "{sid}"), "resumes_from_any_cwd": True,
                "flags": {key: (flag,) for key, _, flag, _ in FLAGS},
                "install": "npm install -g @anthropic-ai/claude-code"},
@@ -1038,11 +1082,41 @@ def glob_scan(provider, spec):
                    f"{INDEX_VERSION}:{st.st_mtime_ns}:{st.st_size}")
 
 
+def claude_scan(provider, spec):
+    for root in CLAUDE_ROOTS:
+        yield from glob_scan(provider, dict(spec, files=os.path.join(root["path"], "projects", "*", "*.jsonl")))
+
+
 def transcript_files():
     found = []
+    disabled = set(config_list("disabled_agents"))
     for provider, spec in PROVIDERS.items():
-        found.extend(spec.get("scan", glob_scan)(provider, spec))
+        if provider not in disabled:
+            found.extend(spec.get("scan", glob_scan)(provider, spec))
     return found
+
+
+def claude_root_of(sid, path=None):
+    """The configured root a Claude session lives in (from its transcript path when known)."""
+    for root in CLAUDE_ROOTS:
+        projects = os.path.join(root["path"], "projects") + os.sep
+        if path and os.path.realpath(path).startswith(os.path.realpath(projects)):
+            return root
+    if path is None:
+        for root in CLAUDE_ROOTS:
+            if glob.glob(os.path.join(glob.escape(root["path"]), "projects", "*", glob.escape(sid) + ".jsonl")):
+                return root
+    return CLAUDE_ROOTS[0]
+
+
+def claude_command(sid, settings):
+    command = resume_command(PROVIDERS["claude"], sid, settings)
+    root = claude_root_of(sid)
+    if root["launcher"]:
+        return shlex.split(root["launcher"]) + command[1:]
+    if os.path.realpath(root["path"]) != os.path.realpath(DEFAULT_CLAUDE):
+        return ["env", f"CLAUDE_CONFIG_DIR={root['path']}"] + command
+    return command
 
 
 def load_cache(files):
@@ -1619,6 +1693,9 @@ def diagnose_lines():
 
 
 def apply_retention():
+    if not retention_fix_allowed():
+        return [f"{C['dim']}retention_fix = false: {short_path(SETTINGS)} is left alone.{R}",
+                f"{C['dim']}Set cleanupPeriodDays there yourself if you want to keep sessions longer.{R}"]
     data = {}
     if os.path.exists(SETTINGS):
         try:
@@ -1645,6 +1722,10 @@ def cleanup_days():
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def retention_fix_allowed():
+    return read_settings()["retention_fix"] is not False
+
+
 def retention_needed():
     value = cleanup_days()
     return value is None or value <= 30
@@ -1655,7 +1736,8 @@ def resume(cwd, uid):
         uid = "claude:" + uid
     provider, _, sid = uid.partition(":")
     settings = read_settings()
-    command = resume_command(PROVIDERS[provider], sid, settings)
+    command = (claude_command(sid, settings) if provider == "claude"
+               else resume_command(PROVIDERS[provider], sid, settings))
     SNAPSHOT.clear()
     live = live_agents()
     exe = herdr_bin()
@@ -1816,6 +1898,191 @@ def fzf_colors():
     ])
 
 
+HELP = """usage: transcripts [command]
+
+  (no command)            open the picker (inside Herdr)
+  search <query> [opts]   search sessions without a screen; see `transcripts search --help`
+  list --json             every indexed session as JSON (metadata, opening prompt when allowed)
+  warm                    build or refresh the index
+  help, -h, --help        this text
+
+Config (HERDR_PLUGIN_CONFIG_DIR/config.toml, one `key = value` per line):
+  claude_roots      comma list of Claude Code folders, each `path[@tier][=launcher]`
+                    (default: $CLAUDE_CONFIG_DIR, else ~/.claude)
+  disabled_agents   comma list of agents never read, e.g. "copilot, gemini"
+  cache_dir         where the index lives (default ~/.cache/herdr-transcripts;
+                    TRANSCRIPTS_CACHE_DIR overrides)
+  agent_tiers       comma list `agent=tier` for agents other than claude
+  restricted_tiers  comma list of tiers whose content only a caller of the same tier
+                    gets from search/list; others get metadata only
+  retention_fix     false: diagnostics never writes cleanupPeriodDays into settings.json
+"""
+
+SEARCH_HELP = """usage: transcripts search <query> [--json] [--scope SCOPE] [--agent AGENT]
+                          [--session UID] [--tier TIER] [--live] [--cwd DIR] [--limit N]
+
+Every word must appear (any order, case-insensitive) in the searched fields; newest first.
+
+  --json          JSON: {"schema": 1, "query", "caller_tier", "results": [...]}; each result has
+                  uid, agent, session_id, title, cwd, branch, modified, size, tier, live,
+                  content_withheld, and when allowed opening_prompt and matches [{field, snippet}]
+  --scope SCOPE   conversation (default), titles, prompts, replies, tools, everything
+  --agent AGENT   only this agent (claude, codex, copilot, ...)
+  --session UID   only this session (agent:id, or a bare Claude id)
+  --tier TIER     only sessions from stores of this tier (a filter: it never widens access)
+  --live          only sessions running in Herdr now
+  --cwd DIR       only sessions recorded in DIR
+  --limit N       at most N results (default 20)
+
+Tier gate: when restricted_tiers is set, content of a restricted tier is matched and returned
+only for a caller of that tier. The caller tier comes from the agent running in the calling
+Herdr pane (HERDR_PANE_ID), else from CLAUDE_CONFIG_DIR matching a claude root, else unknown.
+"""
+
+FIELD_BY_NTH = {"1": "title", "2": "prompts", "3": "replies", "4": "tools"}
+
+
+def tier_for(uid, path=None):
+    provider, _, sid = uid.partition(":")
+    if provider == "claude":
+        return claude_root_of(sid, path)["tier"]
+    tiers = dict(item.partition("=")[::2] for item in config_list("agent_tiers"))
+    return tiers.get(provider, "").strip()
+
+
+def caller_tier(paths, live):
+    pane = os.environ.get("HERDR_PANE_ID")
+    if pane:
+        for uid, agent in live.items():
+            if agent.get("pane_id") == pane:
+                return tier_for(uid, paths.get(uid)) or "unknown"
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if config_dir:
+        for root in CLAUDE_ROOTS:
+            if os.path.realpath(root["path"]) == os.path.realpath(os.path.expanduser(config_dir)):
+                return root["tier"] or "unknown"
+    return "unknown"
+
+
+def snippet(text, needle, width=60):
+    at = text.lower().find(needle)
+    if at < 0:
+        return ""
+    start, end = max(0, at - width), min(len(text), at + len(needle) + width)
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def session_rows(fields=None, query="", opts=None):
+    """Indexed sessions as dicts, gated by tier. ``fields`` None means list mode (no matching)."""
+    opts = opts or {}
+    files = transcript_files()
+    paths = {uid: path for _, _, uid, path, _ in files}
+    live = live_agents()
+    caller = caller_tier(paths, live)
+    restricted = set(config_list("restricted_tiers"))
+    files.sort(key=lambda f: -f[0])
+    words = query.lower().split()
+    out = []
+    for mtime, size, uid, entry in index_entries(files):
+        if not entry.get("cwd") or not (entry.get("title") or entry.get("opening_prompt")):
+            continue
+        agent, _, sid = uid.partition(":")
+        tier = tier_for(uid, paths.get(uid))
+        withheld = tier in restricted and caller != tier
+        if opts.get("agent") and agent != opts["agent"]:
+            continue
+        if opts.get("session") and uid != opts["session"]:
+            continue
+        if opts.get("tier") and tier != opts["tier"]:
+            continue
+        if opts.get("live") and uid not in live:
+            continue
+        if opts.get("cwd") and os.path.realpath(entry["cwd"]) != os.path.realpath(opts["cwd"]):
+            continue
+        row = {"uid": uid, "agent": agent, "session_id": sid, "title": entry.get("title") or "",
+               "cwd": entry["cwd"], "branch": entry.get("branch") or "",
+               "modified": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(mtime)), "size": size,
+               "tier": tier, "live": (live[uid].get("agent_status") or "open") if uid in live else None,
+               "content_withheld": withheld}
+        if fields is not None:
+            allowed = ["title"] if withheld else fields
+            haystacks = [(f, entry.get(f) or "") for f in allowed]
+            if withheld:
+                haystacks += [("cwd", entry["cwd"]), ("branch", entry.get("branch") or "")]
+            combined = " ".join(text for _, text in haystacks).lower()
+            if not words or not all(word in combined for word in words):
+                continue
+            hits = [{"field": f, "snippet": snippet(text, word)} for f, text in haystacks
+                    for word in words[:1] if word in text.lower()]
+            if not withheld:
+                row["matches"] = hits[:3]
+        if not withheld:
+            row["opening_prompt"] = entry.get("opening_prompt") or ""
+        out.append(row)
+        if len(out) >= opts.get("limit", 10 ** 9):
+            break
+    return caller, out
+
+
+def parse_cli(rest, flags, values):
+    opts, words = {}, []
+    it = iter(rest)
+    for arg in it:
+        if arg in flags:
+            opts[flags[arg]] = True
+        elif arg in values:
+            key = values[arg]
+            try:
+                opts[key] = next(it)
+            except StopIteration:
+                raise SystemExit(f"transcripts: {arg} needs a value")
+        elif arg.startswith("--"):
+            raise SystemExit(f"transcripts: unknown option {arg}")
+        else:
+            words.append(arg)
+    return opts, words
+
+
+def cli_search(rest):
+    if not rest or rest[0] in ("-h", "--help"):
+        print(SEARCH_HELP, end="")
+        return 0 if rest else 2
+    opts, words = parse_cli(rest, {"--json": "json", "--live": "live"},
+                            {"--scope": "scope", "--agent": "agent", "--session": "session",
+                             "--tier": "tier", "--cwd": "cwd", "--limit": "limit"})
+    query = " ".join(words).strip()
+    if not query:
+        raise SystemExit("transcripts: search needs a query")
+    scopes = dict(SCOPES)
+    scope = opts.get("scope", "conversation")
+    if scope not in scopes:
+        raise SystemExit(f"transcripts: --scope must be one of {', '.join(scopes)}")
+    if opts.get("session") and ":" not in opts["session"]:
+        opts["session"] = "claude:" + opts["session"]
+    opts["limit"] = int(opts.get("limit", 20))
+    fields = [FIELD_BY_NTH[n] for n in scopes[scope].split(",")]
+    caller, rows = session_rows(fields, query, opts)
+    if opts.get("json"):
+        print(json.dumps({"schema": 1, "query": query, "caller_tier": caller, "results": rows},
+                         ensure_ascii=False, indent=1))
+    else:
+        for row in rows:
+            first = (row.get("matches") or [{}])[0].get("snippet", "")
+            label = row["title"] or (row.get("opening_prompt") or "")[:80]
+            print(f"{row['modified'][:16]}  {row['agent']}  {row['tier'] or '-'}  {label}"
+                  f"{'  › ' + first if first else ''}  {row['uid']}")
+    return 0
+
+
+def cli_list(rest):
+    opts, _ = parse_cli(rest, {"--json": "json"}, {})
+    if not opts.get("json"):
+        raise SystemExit("transcripts: list takes --json (the picker list has no options)")
+    caller, rows = session_rows()
+    print(json.dumps({"schema": 1, "caller_tier": caller, "results": rows}, ensure_ascii=False, indent=1))
+    return 0
+
+
 def main(argv):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1824,6 +2091,13 @@ def main(argv):
         picker()
         return
     command, rest = argv[0], argv[1:]
+    if command in ("-h", "--help", "help"):
+        print(HELP, end="")
+        return 0
+    if command == "search":
+        return cli_search(rest)
+    if command == "list" and rest:
+        return cli_list(rest)
     if command == "list":
         list_rows()
     elif command == "warm":
@@ -1842,9 +2116,10 @@ def main(argv):
     elif command == "overlay" and rest[:1] == ["help"]:
         overlay("keys", help_lines(), buttons=[("esc close", "on_muted")])
     elif command == "overlay" and rest[:1] == ["diagnostics"]:
-        fix = [(f"↵ keep {RETENTION_TARGET} days", "on_accent")] if retention_needed() else []
+        fix = ([(f"↵ keep {RETENTION_TARGET} days", "on_accent")]
+               if retention_needed() and retention_fix_allowed() else [])
         overlay("diagnostics", diagnose_lines(), buttons=fix + [("esc close", "on_muted")],
-                on_enter=lambda: apply_retention() if retention_needed() else None)
+                on_enter=lambda: apply_retention() if retention_needed() and retention_fix_allowed() else None)
     elif command == "resume":
         resume(rest[0], rest[1])
     else:

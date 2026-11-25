@@ -152,11 +152,42 @@ The picker saves scope, sort, time format, agent filter, and resume flags in
 Colours come from `[theme.custom]` in the Herdr config, at `HERDR_CONFIG_PATH`
 when Herdr sets it and `~/.config/herdr/config.toml` otherwise.
 
+The same file takes these keys, edited by hand (`transcripts help` lists them):
+
+| Key | Meaning |
+|---|---|
+| `claude_roots` | Comma list of Claude Code folders to read, each `path[@tier][=launcher]`. Default: `$CLAUDE_CONFIG_DIR`, else `~/.claude`. A session resumes with its root's launcher, or with `env CLAUDE_CONFIG_DIR=<root> claude` for a root other than `~/.claude`. |
+| `disabled_agents` | Comma list of agents whose sessions are never read, e.g. `"copilot, gemini"`. |
+| `cache_dir` | Where the index lives (default `~/.cache/herdr-transcripts`; `TRANSCRIPTS_CACHE_DIR` overrides). |
+| `agent_tiers` | Comma list `agent=tier` for agents other than Claude Code. |
+| `restricted_tiers` | Tiers whose content `search` and `list --json` give only to a caller of the same tier. Other callers get metadata (title, folder, branch, time) and can match titles only. The picker is not affected. |
+| `retention_fix` | `false` stops diagnostics from writing `cleanupPeriodDays` into `settings.json`. |
+
+```toml
+claude_roots = "~/.claude@work, ~/.claude-personal@personal=ccp"
+agent_tiers = "codex=personal, copilot=work"
+restricted_tiers = "work"
+```
+
+## Search from scripts and agents
+
+`./transcripts search <query> --json` searches the index without a screen and prints
+`{"schema": 1, "query", "caller_tier", "results": [...]}`. Each result has `uid`, `agent`,
+`session_id`, `title`, `cwd`, `branch`, `modified`, `size`, `tier`, `live` and
+`content_withheld`, plus `opening_prompt` and `matches` (`field`, `snippet`) when allowed.
+`--scope`, `--agent`, `--session`, `--tier`, `--live`, `--cwd` and `--limit` narrow it;
+`./transcripts search --help` has the details. `./transcripts list --json` lists every session.
+
+The caller tier is the tier of the agent running in the calling Herdr pane (`HERDR_PANE_ID`),
+else of the Claude root named by `CLAUDE_CONFIG_DIR`, else `unknown`. `--tier` only filters
+results; it never widens what a caller gets.
+
 ## Diagnostics
 
 `Ctrl+D` reports dependency versions, index state, session counts, active
 flags, and Claude Code transcript retention. If `cleanupPeriodDays` is 30 or
-lower, diagnostics offers to set it to 3,650 in `~/.claude/settings.json`.
+lower, diagnostics offers to set it to 3,650 in `~/.claude/settings.json` (unless
+`retention_fix = false`).
 
 The index lives in `~/.cache/herdr-transcripts`. Delete that directory, or run
 `./transcripts warm`, to rebuild it.
@@ -165,6 +196,7 @@ The index lives in `~/.cache/herdr-transcripts`. Delete that directory, or run
 
 ```sh
 tests/tui.py
+tests/stores.py   # headless: store config, search CLI, tier gate
 herdr plugin link .
 ```
 
