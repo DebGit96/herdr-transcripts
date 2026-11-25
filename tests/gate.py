@@ -110,12 +110,39 @@ def resume_tests(sb):
         check(f"resume {sid[:8]} runs {want.split(' -- ')[0][:40]!r}", want in calls and avoid not in calls, calls)
 
 
+def harness_ok():
+    try:
+        import pyte  # noqa: F401  (the TUI checks need it, like tests/tui.py)
+    except ImportError:
+        print("picker under the gate: skipped (no pyte)")
+        return False
+    return True
+
+
+def picker_tests(sb):
+    """The owner's own screen: with a tier restricted, the picker (fzf list, reload and preview,
+    which run `transcripts list` and `preview`) still shows every tier's content."""
+    print("picker under the gate")
+    stores.run(sb, "warm", config=CFG)
+    t = harness.run(sb, cols=120, rows=32)
+    t.wait_idle()
+    t.send("orchidflag")
+    screen = t.text()
+    check("the picker lists a work session by its content", "Work rollout" in screen, screen[-600:])
+    check("the picker's preview shows the work content", "rollout needs" in screen, screen[-900:])
+    t.send("\x15")
+    t.send("zebrafinch")
+    check("and personal sessions alongside", "Side project notes" in t.text())
+
+
 def main():
     sb = stores.setup()
     stores.write_claude(sb, ".claude-alt", "33333333-3333-4333-8333-333333333333",
                         os.path.join(sb.root, "code", "ledgerapp"), "alt root prompt", "alt reply")
     gate_tests(sb)
     resume_tests(sb)
+    if harness_ok():
+        picker_tests(sb)
     print()
     if FAILED:
         print(f"{len(FAILED)} failed:")
