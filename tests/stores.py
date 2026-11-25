@@ -58,6 +58,35 @@ def results(proc):
         return {"error": proc.stdout + proc.stderr, "results": []}
 
 
+FAKE_HERDR = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_HERDR_LOG"], "a") as fh:
+    fh.write(" ".join(args) + "\n")
+if args[:2] == ["api", "snapshot"]:
+    print(json.dumps({"result": {"snapshot": {"agents": [
+        {"agent": "claude", "agent_session": {"value": os.environ["FAKE_WORK_SID"]}, "agent_status": "working",
+         "cwd": "/", "pane_id": "w1:p5", "tab_id": "w1:t5"}], "panes": []}}}))
+elif args[:2] == ["pane", "process-info"]:
+    pids = [int(p) for p in os.environ.get("FAKE_PANE_PIDS", "").split(",") if p]
+    print(json.dumps({"result": {"process_info": {"foreground_processes": [{"pid": p} for p in pids]}}}))
+elif args[:2] == ["tab", "create"]:
+    print(json.dumps({"result": {"root_pane": {"pane_id": "w1:p9", "tab_id": "w1:t9"}, "tab": {"tab_id": "w1:t9"}}}))
+else:
+    print(json.dumps({"result": {"type": "ok"}}))
+'''
+
+
+def fake_herdr(sb):
+    """A herdr that reports the work session live in pane w1:p5 and answers process-info with
+    FAKE_PANE_PIDS, so a test can be inside (its own pid) or outside that pane."""
+    path = os.path.join(sb.root, "bin", "fakeherdr")
+    with open(path, "w") as fh:
+        fh.write(FAKE_HERDR)
+    os.chmod(path, 0o755)
+    return {"HERDR_BIN_PATH": path, "FAKE_WORK_SID": WORK_SID}
+
+
 WORK_SID = "11111111-1111-4111-8111-111111111111"
 PERSONAL_SID = "22222222-2222-4222-8222-222222222222"
 ROOTS = {"claude_roots": "~/.claude@work, ~/.claude-personal@personal=ccp",
@@ -190,14 +219,10 @@ def tier_tests(sb):
     proc = run(sb, "search", "zebrafinch", "--json", config=cfg,
                CLAUDE_CONFIG_DIR=os.path.join(sb.root, ".claude-personal"))
     data = results(proc)
-    check("CLAUDE_CONFIG_DIR of a personal root makes a personal caller", data.get("caller_tier") == "personal")
+    check("CLAUDE_CONFIG_DIR does not set the caller tier", data.get("caller_tier") == "unknown")
 
-    sb.set_live([])
-    with open(sb.snapshot_file, "w") as fh:
-        json.dump({"agents": [{"agent": "claude", "agent_session": {"value": WORK_SID}, "agent_status": "working",
-                               "cwd": "/", "pane_id": "w1:p5", "tab_id": "w1:t5"}],
-                   "focused_pane_id": "w1:p5", "panes": []}, fh)
-    proc = run(sb, "search", "orchidflag", "--json", config=cfg, HERDR_PANE_ID="w1:p5")
+    proc = run(sb, "search", "orchidflag", "--json", config=cfg, HERDR_PANE_ID="w1:p5",
+               FAKE_PANE_PIDS=str(os.getpid()), **fake_herdr(sb))
     data = results(proc)
     rows = {r["session_id"]: r for r in data["results"]}
     check("the agent in the calling pane sets the caller tier", data.get("caller_tier") == "work", proc.stderr)

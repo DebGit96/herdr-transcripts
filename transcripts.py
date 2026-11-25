@@ -23,17 +23,37 @@ CONFIG_DIR = os.environ.get("HERDR_PLUGIN_CONFIG_DIR",
 CONFIG = os.path.join(CONFIG_DIR, "config.toml")
 
 
-def config_value(key, default=""):
-    """One raw value from the config file, readable before the providers are defined."""
+DEFAULT_CONFIG = os.path.join(HOME, ".config", "herdr", "plugins", "config", "transcripts", "config.toml")
+GATE_KEYS = ("claude_roots", "agent_tiers", "restricted_tiers")
+
+
+def _value_from(path, key):
     try:
-        with open(CONFIG) as fh:
+        with open(path) as fh:
             for line in fh:
                 m = re.match(r"\s*([A-Za-z_]\w*)\s*=\s*(.+?)\s*$", line)
-                if m and m.group(1) == key:
-                    return m.group(2).strip('"')
+                if not m or m.group(1) != key:
+                    continue
+                raw = m.group(2)
+                if raw.startswith('"'):
+                    end = raw.find('"', 1)
+                    return raw[1:end] if end > 0 else raw[1:]
+                return raw.split("#", 1)[0].strip()
     except OSError:
         pass
-    return default
+    return None
+
+
+def config_value(key, default=""):
+    """One value from the config file, readable before the providers are defined. The keys
+    that decide the tier gate are taken from the default config path when it sets them, so a
+    caller cannot switch the gate off by pointing HERDR_PLUGIN_CONFIG_DIR elsewhere."""
+    if key in GATE_KEYS and CONFIG != DEFAULT_CONFIG:
+        value = _value_from(DEFAULT_CONFIG, key)
+        if value is not None:
+            return value
+    value = _value_from(CONFIG, key)
+    return default if value is None else value
 
 
 def config_list(key):
@@ -1785,12 +1805,16 @@ def resume(cwd, uid):
         tab = ((created or {}).get("tab") or {}).get("tab_id")
         if pane:
             name = re.sub(r"[^a-z0-9_-]", "", f"{provider}-{sid.lower()}")[:26] + f"-{os.getpid() % 100000}"
+            native = command[0] == PROVIDERS[provider]["resume"][0]
             try:
+                if not native:  # a launcher (ccp) or env CLAUDE_CONFIG_DIR=...: type the whole command
+                    raise OSError("not the provider's own binary")
                 subprocess.Popen([exe, "agent", "start", name, "--kind", provider, "--pane", pane,
                                   "--", *command[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
             except OSError:
-                run_herdr(exe, "pane", "send-text", pane, quoted + "\n")
+                if not run_herdr(exe, "pane", "run", pane, quoted):
+                    run_herdr(exe, "pane", "send-text", pane, quoted + "\n")
             if not (tab and run_herdr(exe, "tab", "focus", tab)):
                 run_herdr(exe, "agent", "focus", pane)
             return
@@ -1851,6 +1875,7 @@ def check_requirements():
 def picker():
     if not check_requirements():
         return
+    os.environ["TRANSCRIPTS_PICKER"] = "1"  # fzf's preview and reload run the picker's own commands
     settings = read_settings()
     if settings["cwd_only"]:
         settings["cwd_only"] = False
@@ -1946,21 +1971,42 @@ def tier_for(uid, path=None):
     provider, _, sid = uid.partition(":")
     if provider == "claude":
         return claude_root_of(sid, path)["tier"]
-    tiers = dict(item.partition("=")[::2] for item in config_list("agent_tiers"))
-    return tiers.get(provider, "").strip()
+    tiers = {k.strip(): v.strip() for k, _, v in (item.partition("=") for item in config_list("agent_tiers"))}
+    return tiers.get(provider, "")
+
+
+def _ancestors(pid):
+    chain = set()
+    for _ in range(64):
+        chain.add(pid)
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=2).stdout.strip()
+        except Exception:
+            break
+        if not out.isdigit() or int(out) <= 1:
+            break
+        pid = int(out)
+    return chain
 
 
 def caller_tier(paths, live):
+    """The tier of the agent in the Herdr pane this command runs in, else "unknown". The pane id
+    is believed only when this process descends from one of that pane's foreground processes,
+    so naming another pane in HERDR_PANE_ID does not work. Nothing else (CLAUDE_CONFIG_DIR, a
+    flag) can raise the caller's tier. This holds against agents using the CLI, not against a
+    process that reads the transcript files directly: see the README."""
     pane = os.environ.get("HERDR_PANE_ID")
-    if pane:
-        for uid, agent in live.items():
-            if agent.get("pane_id") == pane:
-                return tier_for(uid, paths.get(uid)) or "unknown"
-    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-    if config_dir:
-        for root in CLAUDE_ROOTS:
-            if os.path.realpath(root["path"]) == os.path.realpath(os.path.expanduser(config_dir)):
-                return root["tier"] or "unknown"
+    if not pane:
+        return "unknown"
+    info = herdr_call("pane", "process-info", "--pane", pane) or {}
+    info = info.get("process_info", info) if isinstance(info, dict) else {}
+    pids = {p.get("pid") for p in info.get("foreground_processes", []) if isinstance(p, dict)}
+    if not pids & _ancestors(os.getpid()):
+        return "unknown"
+    for uid, agent in live.items():
+        if agent.get("pane_id") == pane:
+            return uid_tier(uid, paths) or "unknown"
     return "unknown"
 
 
@@ -1972,11 +2018,20 @@ def snippet(text, needle, width=60):
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
+def uid_tier(uid, paths):
+    """A uid found under several roots takes the strictest tier among them."""
+    tiers = [tier_for(uid, path) for path in paths.get(uid, [None])]
+    restricted = set(config_list("restricted_tiers"))
+    return next((t for t in tiers if t in restricted), tiers[0] if tiers else "")
+
+
 def session_rows(fields=None, query="", opts=None):
     """Indexed sessions as dicts, gated by tier. ``fields`` None means list mode (no matching)."""
     opts = opts or {}
     files = transcript_files()
-    paths = {uid: path for _, _, uid, path, _ in files}
+    paths = {}
+    for _, _, uid, path, _ in files:
+        paths.setdefault(uid, []).append(path)
     live = live_agents()
     caller = caller_tier(paths, live)
     restricted = set(config_list("restricted_tiers"))
@@ -1987,7 +2042,7 @@ def session_rows(fields=None, query="", opts=None):
         if not entry.get("cwd") or not (entry.get("title") or entry.get("opening_prompt")):
             continue
         agent, _, sid = uid.partition(":")
-        tier = tier_for(uid, paths.get(uid))
+        tier = uid_tier(uid, paths)
         withheld = tier in restricted and caller != tier
         if opts.get("agent") and agent != opts["agent"]:
             continue
@@ -2059,7 +2114,13 @@ def cli_search(rest):
         raise SystemExit(f"transcripts: --scope must be one of {', '.join(scopes)}")
     if opts.get("session") and ":" not in opts["session"]:
         opts["session"] = "claude:" + opts["session"]
-    opts["limit"] = int(opts.get("limit", 20))
+    try:
+        opts["limit"] = int(opts.get("limit", 20))
+    except ValueError:
+        opts["limit"] = 0
+    if opts["limit"] < 1:
+        print("transcripts: --limit takes a whole number of 1 or more", file=sys.stderr)
+        return 2
     fields = [FIELD_BY_NTH[n] for n in scopes[scope].split(",")]
     caller, rows = session_rows(fields, query, opts)
     if opts.get("json"):
@@ -2098,6 +2159,11 @@ def main(argv):
         return cli_search(rest)
     if command == "list" and rest:
         return cli_list(rest)
+    if command in ("list", "preview") and config_list("restricted_tiers") \
+            and os.environ.get("TRANSCRIPTS_PICKER") != "1":
+        print(f"transcripts: `{command}` is the picker's own; with restricted_tiers set use "
+              "`search --json` or `list --json`", file=sys.stderr)
+        return 2
     if command == "list":
         list_rows()
     elif command == "warm":

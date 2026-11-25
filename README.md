@@ -178,9 +178,21 @@ restricted_tiers = "work"
 `--scope`, `--agent`, `--session`, `--tier`, `--live`, `--cwd` and `--limit` narrow it;
 `./transcripts search --help` has the details. `./transcripts list --json` lists every session.
 
-The caller tier is the tier of the agent running in the calling Herdr pane (`HERDR_PANE_ID`),
-else of the Claude root named by `CLAUDE_CONFIG_DIR`, else `unknown`. `--tier` only filters
-results; it never widens what a caller gets.
+The caller tier is the tier of the agent running in the calling Herdr pane. `HERDR_PANE_ID`
+is believed only when the caller descends from one of that pane's foreground processes (Herdr's
+`pane process-info`); otherwise, and outside Herdr, the caller is `unknown`. Nothing else raises
+it: not `CLAUDE_CONFIG_DIR`, not `--tier` (a filter that never widens what a caller gets). A
+session found under roots of different tiers takes the restricted one. `claude_roots`,
+`agent_tiers` and `restricted_tiers` are read from
+`~/.config/herdr/plugins/config/transcripts/config.toml` even when `HERDR_PLUGIN_CONFIG_DIR`
+points elsewhere. While a tier is restricted, the picker's own `preview` and bare `list`
+commands refuse to run outside the picker.
+
+What the gate is for: keeping an agent that uses this CLI from pulling another tier's
+conversation text into its context by accident. It is not an operating-system boundary. A
+process running as you can read the transcript files and the index under `cache_dir`
+directly, or fake Herdr's answers through `HERDR_BIN_PATH`, `PATH` or `HOME`. Tell agents to
+use `search` and `list --json` only, and never to read transcript files of another tier.
 
 ## Diagnostics
 
@@ -197,6 +209,7 @@ The index lives in `~/.cache/herdr-transcripts`. Delete that directory, or run
 ```sh
 tests/tui.py
 tests/stores.py   # headless: store config, search CLI, tier gate
+tests/gate.py     # headless: gate hardening, resume per Claude root
 herdr plugin link .
 ```
 
