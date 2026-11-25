@@ -83,6 +83,58 @@ def gate_tests(sb):
               proc.stderr[-200:])
 
 
+def rereview_tests(sb):
+    print("re-review")
+    herdr = fake_herdr(sb)
+    conf_dir = os.path.join(sb.root, ".config", "herdr", "plugins", "config", "transcripts")
+    conf = os.path.join(conf_dir, "config.toml")
+
+    def write(text):
+        os.makedirs(conf_dir, exist_ok=True)
+        with open(conf, "w") as fh:
+            fh.write(text)
+
+    roots = 'claude_roots = "~/.claude@work, ~/.claude-personal@personal=ccp"\n'
+    write(roots + 'restricted_tiers = "work"  # keep it\n')
+    stores.run(sb, "apply", "time")
+    proc = stores.run(sb, "search", "orchidflag", "--json")
+    check("a picker setting change keeps a commented gate key intact", results(proc)["results"] == [],
+          open(conf).read())
+    check("the commented gate line is kept verbatim", 'restricted_tiers = "work"  # keep it' in open(conf).read())
+
+    for form in ("'work'", '["work"]', "[ 'work' ]"):
+        write(roots + f"restricted_tiers = {form}\n")
+        proc = stores.run(sb, "search", "orchidflag", "--json")
+        check(f"restricted_tiers = {form} restricts", results(proc)["results"] == [], proc.stdout[:200])
+
+    write(roots + 'restricted_tiers = "work"\n')
+    ghost = "99999999-9999-4999-8999-999999999999"
+    proc = stores.run(sb, "search", "orchidflag", "--json", HERDR_PANE_ID="w1:p5",
+                      FAKE_PANE_PIDS=str(os.getpid()), **dict(herdr, FAKE_WORK_SID=ghost))
+    check("a verified caller whose session is under no root is unknown",
+          results(proc).get("caller_tier") == "unknown" and results(proc)["results"] == [], proc.stdout[:200])
+
+    copy_dir = os.path.join(sb.root, ".claude", "projects", "copied")
+    os.makedirs(copy_dir, exist_ok=True)
+    src = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(sb.root, ".claude-personal", "projects"))
+           for f in fs if f == PERSONAL_SID + ".jsonl"][0]
+    with open(src) as fh, open(os.path.join(copy_dir, PERSONAL_SID + ".jsonl"), "w") as out:
+        out.write(fh.read())
+    proc = stores.run(sb, "search", "orchidflag", "--json", HERDR_PANE_ID="w1:p5",
+                      FAKE_PANE_PIDS=str(os.getpid()), **dict(herdr, FAKE_WORK_SID=PERSONAL_SID))
+    check("a caller whose session sits in a personal and a work root is not raised to work",
+          results(proc).get("caller_tier") != "work" and results(proc)["results"] == [], proc.stdout[:200])
+    os.remove(os.path.join(copy_dir, PERSONAL_SID + ".jsonl"))
+
+    write('claude_roots = "~/.claude@unknown, ~/.claude-personal@personal"\nrestricted_tiers = "unknown"\n')
+    proc = stores.run(sb, "search", "orchidflag", "--json")
+    check("a tier named unknown never matches an unverified caller", results(proc)["results"] == [],
+          proc.stdout[:200])
+    help_text = stores.run(sb, "search", "--help").stdout
+    check("search --help no longer names CLAUDE_CONFIG_DIR as a caller signal", "CLAUDE_CONFIG_DIR" not in help_text)
+    write(roots + 'restricted_tiers = "work"\n')
+
+
 def resume_tests(sb):
     print("resume through herdr")
     herdr = fake_herdr(sb)
@@ -140,6 +192,7 @@ def main():
     stores.write_claude(sb, ".claude-alt", "33333333-3333-4333-8333-333333333333",
                         os.path.join(sb.root, "code", "ledgerapp"), "alt root prompt", "alt reply")
     gate_tests(sb)
+    rereview_tests(sb)
     resume_tests(sb)
     if harness_ok():
         picker_tests(sb)

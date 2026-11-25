@@ -160,7 +160,7 @@ The same file takes these keys, edited by hand (`transcripts help` lists them):
 | `disabled_agents` | Comma list of agents whose sessions are never read, e.g. `"copilot, gemini"`. |
 | `cache_dir` | Where the index lives (default `~/.cache/herdr-transcripts`; `TRANSCRIPTS_CACHE_DIR` overrides). |
 | `agent_tiers` | Comma list `agent=tier` for agents other than Claude Code. |
-| `restricted_tiers` | Tiers whose content `search` and `list --json` give only to a caller of the same tier. Other callers get metadata (title, folder, branch, time) and can match titles only. The picker is not affected. |
+| `restricted_tiers` | Tiers whose content `search` and `list --json` give only to a caller of the same tier. Other callers get metadata (title, folder, branch, time) and can match only those. The picker is not affected. |
 | `retention_fix` | `false` stops diagnostics from writing `cleanupPeriodDays` into `settings.json`. |
 
 ```toml
@@ -188,10 +188,16 @@ session found under roots of different tiers takes the restricted one. `claude_r
 points elsewhere. While a tier is restricted, the picker's own `preview` and bare `list`
 commands refuse to run outside the picker.
 
+The picker rewrites only its own keys (scope, sort, time, agent, flags) in the config file;
+the store, cache and tier keys and any comments stay as you wrote them. A caller whose own
+session is under no root, or under roots of different tiers, is `unknown`, and the tier name
+`unknown` never matches a caller.
+
 What the gate is for: keeping an agent that uses this CLI from pulling another tier's
 conversation text into its context by accident. It is not an operating-system boundary. A
 process running as you can read the transcript files and the index under `cache_dir`
-directly, or fake Herdr's answers through `HERDR_BIN_PATH`, `PATH` or `HOME`. Tell agents to
+directly, fake Herdr's answers through `HERDR_BIN_PATH`, `PATH` or `HOME`, or point
+`TRANSCRIPTS_CACHE_DIR` somewhere and run `warm` to get a copy of every tier's index there. Tell agents to
 use `search` and `list --json` only, and never to read transcript files of another tier.
 
 ## Diagnostics

@@ -27,18 +27,28 @@ DEFAULT_CONFIG = os.path.join(HOME, ".config", "herdr", "plugins", "config", "tr
 GATE_KEYS = ("claude_roots", "agent_tiers", "restricted_tiers")
 
 
+CONFIG_LINE = re.compile(r"\s*([A-Za-z_]\w*)\s*=\s*(.+?)\s*$")
+
+
+def parse_raw(raw):
+    """A config value as text: "x" or 'x' (up to the closing quote), ["a", 'b'] (joined with
+    commas), else the bare text before any # comment."""
+    if raw[:1] in ('"', "'"):
+        end = raw.find(raw[0], 1)
+        return raw[1:end] if end > 0 else raw[1:]
+    if raw.startswith("["):
+        items = re.findall(r'"([^"]*)"|\'([^\']*)\'', raw.split("]", 1)[0])
+        return ", ".join(a or b for a, b in items)
+    return raw.split("#", 1)[0].strip()
+
+
 def _value_from(path, key):
     try:
         with open(path) as fh:
             for line in fh:
-                m = re.match(r"\s*([A-Za-z_]\w*)\s*=\s*(.+?)\s*$", line)
-                if not m or m.group(1) != key:
-                    continue
-                raw = m.group(2)
-                if raw.startswith('"'):
-                    end = raw.find('"', 1)
-                    return raw[1:end] if end > 0 else raw[1:]
-                return raw.split("#", 1)[0].strip()
+                m = CONFIG_LINE.match(line)
+                if m and m.group(1) == key:
+                    return parse_raw(m.group(2))
     except OSError:
         pass
     return None
@@ -140,11 +150,11 @@ def read_settings():
     try:
         with open(CONFIG) as fh:
             for line in fh:
-                m = re.match(r"\s*([A-Za-z_]\w*)\s*=\s*(.+?)\s*$", line)
+                m = CONFIG_LINE.match(line)
                 if not m or m.group(1) not in DEFAULTS:
                     continue
-                key, raw = m.group(1), m.group(2)
-                out[key] = raw == "true" if raw in ("true", "false") else raw.strip('"')
+                key, value = m.group(1), parse_raw(m.group(2))
+                out[key] = value == "true" if value in ("true", "false") else value
     except OSError:
         pass
     for key, allowed in (("scope", [s for s, _ in SCOPES]), ("sort", SORTS), ("time", TIMES),
@@ -154,9 +164,23 @@ def read_settings():
     return out
 
 
+PICKER_KEYS = ("scope", "sort", "time", "cwd_only", "agent", "skip_permissions", "chrome")
+
+
 def write_settings(settings):
+    """Rewrite the picker's own keys; every other line (the store, cache and tier keys the user
+    writes by hand, comments included) is kept verbatim."""
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    body = "".join(f"{k} = {json.dumps(settings[k])}\n" for k in sorted(DEFAULTS))
+    kept = []
+    try:
+        with open(CONFIG) as fh:
+            for line in fh:
+                m = CONFIG_LINE.match(line)
+                if not (m and m.group(1) in PICKER_KEYS):
+                    kept.append(line if line.endswith("\n") else line + "\n")
+    except OSError:
+        pass
+    body = "".join(f"{k} = {json.dumps(settings[k])}\n" for k in sorted(PICKER_KEYS)) + "".join(kept)
     tmp = f"{CONFIG}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(body)
@@ -1961,7 +1985,8 @@ Every word must appear (any order, case-insensitive) in the searched fields; new
 
 Tier gate: when restricted_tiers is set, content of a restricted tier is matched and returned
 only for a caller of that tier. The caller tier comes from the agent running in the calling
-Herdr pane (HERDR_PANE_ID), else from CLAUDE_CONFIG_DIR matching a claude root, else unknown.
+Herdr pane (HERDR_PANE_ID, believed only when this process runs inside that pane), else
+unknown.
 """
 
 FIELD_BY_NTH = {"1": "title", "2": "prompts", "3": "replies", "4": "tools"}
@@ -2006,8 +2031,18 @@ def caller_tier(paths, live):
         return "unknown"
     for uid, agent in live.items():
         if agent.get("pane_id") == pane:
-            return uid_tier(uid, paths) or "unknown"
+            return caller_session_tier(uid, paths)
     return "unknown"
+
+
+def caller_session_tier(uid, paths):
+    """The caller's own session: a Claude session must sit under configured roots that all
+    agree on one tier, else the caller is unknown (never the first root's tier, never the
+    strictest of several)."""
+    if uid.partition(":")[0] == "claude":
+        tiers = {tier_for(uid, path) for path in paths.get(uid, [])}
+        return tiers.pop() or "unknown" if len(tiers) == 1 else "unknown"
+    return tier_for(uid) or "unknown"
 
 
 def snippet(text, needle, width=60):
@@ -2043,7 +2078,7 @@ def session_rows(fields=None, query="", opts=None):
             continue
         agent, _, sid = uid.partition(":")
         tier = uid_tier(uid, paths)
-        withheld = tier in restricted and caller != tier
+        withheld = tier in restricted and (caller != tier or caller == "unknown")
         if opts.get("agent") and agent != opts["agent"]:
             continue
         if opts.get("session") and uid != opts["session"]:
